@@ -1,0 +1,8 @@
+{
+  "workspaceRoot": "/absolute/path/to/project",
+  "transport": "stdio",
+  "httpHost": "127.0.0.1",
+  "httpPort": 8080,
+  "apiKey": "change-me",
+  "allowUnauthenticated": false
+}
