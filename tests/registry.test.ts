@@ -45,4 +45,13 @@ describe("ToolRegistry", () => {
       /path traversal/,
     );
   });
+
+  it('list_files with { path: "." } returns the workspace root contents', async () => {
+    fs.writeFileSync(path.join(root, "Hellow.txt"), "x");
+    fs.writeFileSync(path.join(root, "direct-test.txt"), "y");
+
+    const result = (await registry.execute("list_files", { path: "." })) as string;
+    expect(result).toContain("Hellow.txt");
+    expect(result).toContain("direct-test.txt");
+  });
 });

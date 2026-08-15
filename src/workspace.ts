@@ -2,12 +2,56 @@ import fs from "node:fs";
 import path from "node:path";
 
 /**
+ * A minimal subset of the `path` API so the pure path helpers can be exercised
+ * with either the platform `path` module or `path.win32` in tests.
+ */
+export interface PathApi {
+  normalize(p: string): string;
+  resolve(...parts: string[]): string;
+  relative(from: string, to: string): string;
+  isAbsolute(p: string): boolean;
+  sep: string;
+  dirname(p: string): string;
+}
+
+/**
+ * Normalize a path for *comparison only* (never for filesystem access).
+ *
+ * On Windows, `fs.realpathSync()` can return a verbatim `\\?\D:\...` path (via
+ * `GetFinalPathNameByHandle`) and may differ from the configured root only in
+ * case. Both forms refer to the same file, so we strip the `\\?\` prefix and
+ * compare case-insensitively. This is a no-op on POSIX.
+ */
+export function canonicalizePath(p: string, pathApi: PathApi, isWindows: boolean): string {
+  let out = pathApi.normalize(p);
+  if (isWindows) {
+    if (out.startsWith("\\\\?\\")) out = out.slice(4);
+    out = out.toLowerCase();
+  }
+  return out;
+}
+
+/**
+ * True when `candidate` is the root itself or a descendant of `root`,
+ * regardless of Windows `\\?\` prefix / case differences.
+ */
+export function isWithinRoot(root: string, candidate: string, pathApi: PathApi, isWindows: boolean): boolean {
+  const a = canonicalizePath(root, pathApi, isWindows);
+  const b = canonicalizePath(candidate, pathApi, isWindows);
+  const rel = pathApi.relative(a, b);
+  if (rel === "") return true; // candidate === root
+  if (rel === ".." || rel.startsWith(`..${pathApi.sep}`)) return false;
+  return !pathApi.isAbsolute(rel);
+}
+
+/**
  * All local file access for the agent goes through this class. It enforces a
  * single workspace root and rejects anything that would escape it.
  */
 export class Workspace {
   /** Fully resolved (realpath) workspace root. */
   readonly root: string;
+  private readonly isWindows = process.platform === "win32";
 
   constructor(root: string) {
     const abs = path.resolve(root);
@@ -41,9 +85,13 @@ export class Workspace {
       throw new WorkspaceError("path traversal is not allowed");
     }
 
+    // "." (and equivalent forms like "./") means the workspace root itself.
+    if (normalized === "." || normalized === "") {
+      return this.root;
+    }
+
     const abs = path.resolve(this.root, normalized);
-    const rel = path.relative(this.root, abs);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    if (!isWithinRoot(this.root, abs, path, this.isWindows)) {
       throw new WorkspaceError("path escapes the workspace root");
     }
 
@@ -66,8 +114,7 @@ export class Workspace {
     }
 
     const real = fs.realpathSync(cursor);
-    const rel = path.relative(this.root, real);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    if (!isWithinRoot(this.root, real, path, this.isWindows)) {
       throw new WorkspaceError("path resolves outside the workspace (symlink)");
     }
   }

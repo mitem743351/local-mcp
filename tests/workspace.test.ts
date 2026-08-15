@@ -54,6 +54,31 @@ describe("Workspace operations", () => {
     expect(entries.find((e) => e.name === "sub")?.type).toBe("directory");
   });
 
+  it('list(".") resolves to the workspace root and lists its files', () => {
+    fs.writeFileSync(path.join(root, "Hellow.txt"), "x");
+    fs.writeFileSync(path.join(root, "direct-test.txt"), "y");
+
+    // "." must resolve to WORKSPACE_ROOT.
+    expect(ws.resolvePath(".")).toBe(ws.root);
+
+    const names = ws.list(".").map((e) => e.name).sort();
+    expect(names).toEqual(["Hellow.txt", "direct-test.txt"]);
+  });
+
+  it("list of a nested path returns that directory's files", () => {
+    fs.mkdirSync(path.join(root, "src"));
+    fs.writeFileSync(path.join(root, "src", "main.ts"), "export {};\n");
+
+    const names = ws.list("src").map((e) => e.name);
+    expect(names).toEqual(["main.ts"]);
+  });
+
+  it("list treats empty string and ./ as the root too", () => {
+    fs.writeFileSync(path.join(root, "only.txt"), "x");
+    expect(ws.list("").map((e) => e.name)).toEqual(["only.txt"]);
+    expect(ws.list("./").map((e) => e.name)).toEqual(["only.txt"]);
+  });
+
   it("reads and writes files", () => {
     ws.writeFile("dir/file.txt", "content");
     expect(ws.readFile("dir/file.txt")).toBe("content");
