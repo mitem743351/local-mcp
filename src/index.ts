@@ -2,13 +2,11 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { Brain } from "./brain.js";
-import { PlaywrightChatbotAdapter } from "./chatbot.js";
+import { createApiServer, type ApiServer } from "./api/server.js";
 import { loadConfig } from "./config.js";
 import { log, logError } from "./logger.js";
-import { createToolRegistry } from "./registry.js";
+import { Runtime } from "./runtime.js";
 import { Session } from "./session.js";
-import { Workspace } from "./workspace.js";
 
 async function run(): Promise<void> {
   let config;
@@ -22,33 +20,19 @@ async function run(): Promise<void> {
     process.exit(1);
   }
 
-  let workspace: Workspace;
+  let runtime: Runtime;
   try {
-    workspace = new Workspace(config.workspaceRoot);
+    runtime = new Runtime({ config });
   } catch (err) {
     logError("error", err);
     process.exit(1);
   }
 
   const session = new Session();
-  log("session created", { sessionId: session.id, workspaceRoot: workspace.root });
+  log("session created", { sessionId: session.id, workspaceRoot: runtime.workspace.root });
 
-  const registry = createToolRegistry(workspace);
-
-  const model = new PlaywrightChatbotAdapter({
-    url: config.chatbotUrl,
-    profileDir: config.playwrightProfileDir,
-    headless: config.headless,
-    timeoutMs: config.timeoutMs,
-    responseTimeoutMs: config.responseTimeoutMs,
-    idleTimeoutMs: config.idleTimeoutMs,
-    debug: config.debug,
-    debugDir: config.debugDir,
-    authUrlPattern: config.authUrlPattern,
-    selectors: config.selectors,
-  });
-
-  const brain = new Brain(model, registry, session);
+  const { brain } = runtime.createBrain(session);
+  const registry = runtime.registry;
 
   const server = new McpServer({
     name: "local-mcp-web-agent",
@@ -76,8 +60,7 @@ async function run(): Promise<void> {
   );
 
   // Direct workspace tools (backward compatible), sourced from the SAME
-  // canonical registry — no duplicated definitions. The Brain remains the
-  // control point for model-driven actions; these are convenience MCP tools.
+  // canonical registry — no duplicated definitions.
   for (const tool of registry.list()) {
     server.registerTool(
       tool.name,
@@ -98,8 +81,16 @@ async function run(): Promise<void> {
     );
   }
 
-  // Keep the browser closed on clean shutdown.
+  // Optional OpenAI-compatible HTTP API (same Brain, same runtime).
+  let api: ApiServer | null = null;
+  if (config.openaiCompatEnabled) {
+    api = createApiServer({ config, runtime });
+    await api.start();
+  }
+
+  // Keep the browser and API closed on clean shutdown.
   const shutdown = async () => {
+    if (api) await api.close().catch(() => {});
     await brain.close().catch(() => {});
     await server.close().catch(() => {});
     process.exit(0);

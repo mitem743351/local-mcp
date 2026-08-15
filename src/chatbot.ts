@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { chromium, type BrowserContext, type Page } from "playwright";
-import type { SelectorConfig } from "./config.js";
+import type { Config, SelectorConfig } from "./config.js";
 import { log } from "./logger.js";
 import {
   parseModelResponse,
@@ -64,6 +64,22 @@ export interface ChatbotOptions {
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 250;
+
+/** Build the adapter options object from a parsed Config (single source of truth). */
+export function chatbotOptionsFromConfig(config: Config): ChatbotOptions {
+  return {
+    url: config.chatbotUrl,
+    profileDir: config.playwrightProfileDir,
+    headless: config.headless,
+    timeoutMs: config.timeoutMs,
+    responseTimeoutMs: config.responseTimeoutMs,
+    idleTimeoutMs: config.idleTimeoutMs,
+    debug: config.debug,
+    debugDir: config.debugDir,
+    authUrlPattern: config.authUrlPattern,
+    selectors: config.selectors,
+  };
+}
 
 /**
  * A thin wrapper over the browser so the orchestration logic can be unit-tested

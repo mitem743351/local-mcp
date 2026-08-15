@@ -48,6 +48,20 @@ export const ConfigSchema = z.object({
   /** Optional regex matched against the page URL to detect an auth redirect. */
   authUrlPattern: z.string().optional(),
   selectors: SelectorConfigSchema.default({}),
+  // --- OpenAI-compatible HTTP API -------------------------------------------
+  /** Serve an OpenAI-compatible HTTP API alongside MCP. */
+  openaiCompatEnabled: z.boolean().default(false),
+  /** Bind address for the HTTP API (127.0.0.1 by default). */
+  openaiCompatHost: z.string().default("127.0.0.1"),
+  /** Port for the HTTP API. */
+  openaiCompatPort: z.number().int().positive().default(8080),
+  /** Model id advertised by /v1/models and accepted by /v1/chat/completions. */
+  modelId: z.string().default("qwen-web"),
+  /** Bearer token required to call the API. Unauthenticated local access only
+   *  when unset AND allowNoAuth is true. */
+  apiKey: z.string().optional(),
+  /** Allow unauthenticated local access when no API_KEY is configured. */
+  allowNoAuth: z.boolean().default(false),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;
@@ -102,6 +116,13 @@ function collectRaw(): Record<string, unknown> {
   pick("debug", envBoolean("DEBUG_CHATBOT"));
   pick("debugDir", process.env.DEBUG_DIR);
   pick("authUrlPattern", process.env.CHATBOT_AUTH_URL_PATTERN);
+
+  pick("openaiCompatEnabled", envBoolean("OPENAI_COMPAT_ENABLED"));
+  pick("openaiCompatHost", process.env.OPENAI_COMPAT_HOST);
+  pick("openaiCompatPort", envNumber("OPENAI_COMPAT_PORT"));
+  pick("modelId", process.env.MODEL_ID);
+  pick("apiKey", process.env.API_KEY);
+  pick("allowNoAuth", envBoolean("OPENAI_COMPAT_ALLOW_NO_AUTH"));
 
   const selectors = (raw.selectors ?? {}) as Record<string, unknown>;
   pick("selectors", {

@@ -45,10 +45,75 @@ never sees MCP concepts — it receives tool definitions, requests tool calls,
 and reads tool results. The Brain validates and executes every tool call
 against the registry, which is the only path to the filesystem.
 
-This is a **first vertical slice**: functional and understandable, not
-feature-rich. It deliberately avoids an HTTP API, a database, Docker, git
-automation, shell execution, autonomous retry loops, and multi-agent
-abstractions — those are future phases.
+Two additional entry points feed the same Brain:
+
+```text
+MCP Client ────┐
+               ├──> MCP Brain
+ZCode ──HTTP───┘
+```
+
+- **MCP** is the tool/control interface (`ask`, `list_files`, …).
+- **OpenAI-compatible HTTP** is a model/provider interface so tools like ZCode
+  can use this process as a local OpenAI-style model provider.
+
+Both are thin adapters over the single Brain. The HTTP API does not become a
+second brain, and it contains no Playwright/filesystem/orchestration code.
+
+This is a **vertical slice**: functional and understandable, not feature-rich.
+It deliberately avoids a database, Docker, git automation, shell execution,
+autonomous retry loops, multi-agent abstractions, and cloud deployment — those
+are future phases.
+
+---
+
+## OpenAI-compatible HTTP API
+
+The process can also expose an OpenAI-compatible API (disabled by default).
+Endpoints:
+
+```text
+GET  /health
+GET  /v1/models
+POST /v1/chat/completions
+```
+
+Example:
+
+```bash
+curl \
+  -H "Authorization: Bearer local" \
+  -H "Content-Type: application/json" \
+  http://127.0.0.1:8080/v1/chat/completions \
+  -d '{
+    "model": "qwen-web",
+    "messages": [ { "role": "user", "content": "Reply with exactly MCP_API_OK" } ],
+    "stream": false
+  }'
+```
+
+Enable it with `OPENAI_COMPAT_ENABLED=true` and configure `MODEL_ID`,
+`API_KEY`, `OPENAI_COMPAT_HOST`, and `OPENAI_COMPAT_PORT` (see Configuration).
+The server binds to `127.0.0.1` by default and requires a bearer token when
+`API_KEY` is set. It never binds to `0.0.0.0` unless you explicitly change the
+host.
+
+**Conversation/session mapping** (documented extension): each API conversation
+maps to one Brain session → one web-chatbot conversation. Use the
+`X-Session-ID` request header to select a conversation explicitly; without it,
+a single deterministic `default` session is reused across headerless requests.
+The server echoes the resolved id back in the `X-Session-ID` response header.
+
+**Message handling**: the last `user` message becomes the task; earlier
+messages are carried by the persistent web-chatbot conversation (the Brain's
+own system/tool prompt remains authoritative — a client `system` message never
+overrides it). Unsupported parameters (`temperature`, `max_tokens`, …) are
+accepted but not mapped to the underlying chatbot.
+
+**Streaming**: `stream: true` is supported as *compatibility* streaming — the
+adapter returns the complete answer, which is emitted as a few SSE chunks
+(role → content → finish) ending in `data: [DONE]`. It is **not** token-by-token
+streaming.
 
 ---
 
@@ -106,6 +171,12 @@ Optional values:
 | `CHATBOT_ASSISTANT_SELECTOR`| `selectors.assistantMessage` | `[data-message-author-role='assistant']` |
 | `CHATBOT_STOP_SELECTOR`     | `selectors.stopGenerating`   | *(none — idle detection is used)*     |
 | `CHATBOT_AUTH_INDICATOR_SELECTOR` | `selectors.authIndicator` | `input[type='password']`              |
+| `OPENAI_COMPAT_ENABLED`     | `openaiCompatEnabled`       | `false` (enable the HTTP API)         |
+| `OPENAI_COMPAT_HOST`        | `openaiCompatHost`          | `127.0.0.1`                           |
+| `OPENAI_COMPAT_PORT`        | `openaiCompatPort`          | `8080`                                |
+| `MODEL_ID`                  | `modelId`                   | `qwen-web`                            |
+| `API_KEY`                   | `apiKey`                    | *(none — set to require a bearer key)*|
+| `OPENAI_COMPAT_ALLOW_NO_AUTH` | `allowNoAuth`             | `false`                               |
 
 The `WORKSPACE_ROOT` is the single directory the agent can touch. All file
 access is sandboxed to it (see "Workspace security" below).
@@ -247,6 +318,16 @@ These verify, deterministically and offline:
   (stability state machine), error classification, recovery, and streaming
   response extraction (via a fake in-memory browser driver).
 
+### API verification (mock model)
+
+```bash
+npm run test:api
+```
+
+starts the HTTP API with a **mock** model (no browser, no chatbot account) and
+verifies `/health`, `/v1/models`, authentication, a non-streaming completion,
+streaming SSE, and the unknown-model error. Deterministic and offline.
+
 ### Mock browser verification
 
 `tests/browser-integration.test.ts` runs the complete workflow
@@ -298,8 +379,34 @@ inside `WORKSPACE_ROOT`. On success you should observe the model (a) request
 (d) confirm — with `real-browser-test-out.txt` appearing in `WORKSPACE_ROOT`
 containing the contents the model wrote.
 
+### ZCode / OpenAI-client setup
+
+The agent has **not** been tested against ZCode (no ZCode install here). For the
+user to connect ZCode (or any OpenAI-compatible client):
+
+1. Start the process with `OPENAI_COMPAT_ENABLED=true` (and a configured
+   `API_KEY`, `MODEL_ID`, authenticated browser profile).
+2. Verify:
+   ```bash
+   curl http://127.0.0.1:8080/v1/models -H "Authorization: Bearer local"
+   ```
+3. In ZCode, add a custom OpenAI-compatible provider:
+   ```text
+   Base URL = http://127.0.0.1:8080/v1
+   Model    = qwen-web   (your MODEL_ID)
+   API key  = local      (your API_KEY)
+   ```
+4. Send a normal coding prompt and observe the model drive `read_file` /
+   `write_file` against `WORKSPACE_ROOT`.
+
 ## 10. Known limitations
 
+- **Streaming is compatibility streaming** (whole answer emitted as a few SSE
+  chunks), not token-by-token; the adapter returns a complete `ModelResponse`.
+- **In-memory sessions**: one web-chatbot conversation per API session; no
+  database, no persistence. Concurrent API sessions each launch their own
+  browser context (the persistent profile dir is shared, so heavy concurrent
+  use may conflict on the browser profile).
 - **Single conversation**: one chatbot conversation per MCP process; no
   persistent session storage.
 - **No testing / build execution**: the agent cannot run tests, git, shell
@@ -349,7 +456,14 @@ local-mcp-web-agent/
 │   ├── session.ts       # in-memory session state (conversation + tool history)
 │   ├── config.ts        # config loading (env + config.json + defaults)
 │   ├── logger.ts        # structured stderr logging
-│   └── test-browser.ts  # manual browser-test command (user-run, not in `npm test`)
+│   ├── runtime.ts       # shared Workspace + ToolRegistry + Brain factory
+│   ├── test-browser.ts  # manual browser-test command (user-run, not in `npm test`)
+│   ├── test-api.ts      # manual API smoke test (mock model, not in `npm test`)
+│   └── api/
+│       ├── server.ts    # OpenAI-compatible HTTP routes (thin)
+│       ├── openai.ts    # OpenAI <-> Brain message/response translation
+│       ├── sessions.ts  # API session <-> Brain session mapping
+│       └── errors.ts    # OpenAI-style error mapping
 ├── examples/
 │   └── mock-chatbot.html  # optional streaming test double for the web chatbot
 ├── tests/               # vitest tests (workspace, registry, protocol, brain,
@@ -370,4 +484,5 @@ npm run build          # compile to dist/
 npm run dev            # run with tsx (no build step)
 npm run test:browser   # USER-run: connect to the real chatbot (requires auth)
 npm run test:browser:loop  # USER-run: full read/write tool loop
+npm run test:api       # offline API smoke test (mock model)
 ```

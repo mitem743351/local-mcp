@@ -13,5 +13,11 @@
     "submitWithEnter": true,
     "assistantMessage": "[data-message-author-role='assistant']",
     "authIndicator": "input[type='password']"
-  }
+  },
+  "openaiCompatEnabled": false,
+  "openaiCompatHost": "127.0.0.1",
+  "openaiCompatPort": 8080,
+  "modelId": "qwen-web",
+  "apiKey": "local",
+  "allowNoAuth": false
 }

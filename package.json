@@ -14,6 +14,7 @@
     "test": "vitest run",
     "test:browser": "tsx src/test-browser.ts",
     "test:browser:loop": "tsx src/test-browser.ts --loop",
+    "test:api": "tsx src/test-api.ts",
     "typecheck": "tsc --noEmit"
   },
   "engines": {
