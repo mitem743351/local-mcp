@@ -36,7 +36,8 @@ async function run(): Promise<void> {
   log("mcp server initialized", { workspaceRoot: workspace.root, transport: config.transport });
 
   // Each transport needs its own McpServer instance (a single McpServer binds
-  // exactly one transport), but they all share the same tool registry.
+  // exactly one transport), but they all share the same tool registry. For the
+  // HTTP transport, the session manager creates one McpServer per MCP session.
   const servers: McpServer[] = [];
   let http: HttpHandle | null = null;
 
@@ -47,9 +48,7 @@ async function run(): Promise<void> {
   }
 
   if (config.transport === "http" || config.transport === "both") {
-    const server = createMcpServer(registry);
-    servers.push(server);
-    http = await startHttpTransport(server, config);
+    http = await startHttpTransport(registry, config);
   }
 
   const shutdown = async () => {
