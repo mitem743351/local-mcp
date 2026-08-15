@@ -50,12 +50,13 @@
         // Simulate a short "thinking" delay before answering.
         setTimeout(() => {
           let reply;
-          if (text.includes("Task:")) {
+          if (text.includes("You are a coding agent")) {
+            // First turn: the injected system prompt + task. Request a read.
             reply =
-              '<tool_call>\n{"name":"read_file","arguments":{"path":"demo.txt"}}\n</tool_call>';
+              '<tool_call>\n{"id":"call_1","name":"read_file","arguments":{"path":"demo.txt"}}\n</tool_call>';
           } else if (text.includes("read_file") && text.includes("<tool_result>")) {
             reply =
-              '<tool_call>\n{"name":"write_file","arguments":{"path":"demo.txt","content":"updated by the mock agent\\n"}}\n</tool_call>';
+              '<tool_call>\n{"id":"call_2","name":"write_file","arguments":{"path":"demo.txt","content":"updated by the mock agent\\n"}}\n</tool_call>';
           } else if (text.includes("write_file") && text.includes("<tool_result>")) {
             reply =
               "Done. I read demo.txt through the controller and wrote an updated version back to the workspace.";

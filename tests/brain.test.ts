@@ -2,18 +2,28 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { Brain, formatToolResults, parseToolCalls } from "../src/brain.js";
-import type { ChatbotAdapter } from "../src/chatbot.js";
+import { Brain } from "../src/brain.js";
+import {
+  parseModelResponse,
+  type ModelAdapter,
+  type ModelRequest,
+  type ModelResponse,
+} from "../src/protocol.js";
+import { createToolRegistry } from "../src/registry.js";
 import { Session } from "../src/session.js";
 import { Workspace } from "../src/workspace.js";
 
-/** A scripted in-memory chatbot that mimics the web adapter's contract. */
-class FakeChatbot implements ChatbotAdapter {
-  messages: string[] = [];
-  private responses: string[] = [];
+/**
+ * A scripted in-memory model that implements ModelAdapter. It records every
+ * request and returns queued responses (raw text is run through the real
+ * parser, so the full protocol path is exercised).
+ */
+class FakeModel implements ModelAdapter {
+  requests: ModelRequest[] = [];
+  private responses: (string | ModelResponse)[] = [];
   connected = false;
 
-  constructor(responses: string[]) {
+  constructor(responses: (string | ModelResponse)[]) {
     this.responses = responses;
   }
 
@@ -21,111 +31,161 @@ class FakeChatbot implements ChatbotAdapter {
     this.connected = true;
   }
 
-  async sendMessage(message: string): Promise<string> {
-    this.messages.push(message);
-    return this.responses.shift() ?? "done";
+  async send(request: ModelRequest): Promise<ModelResponse> {
+    this.requests.push(request);
+    const next = this.responses.shift();
+    if (next === undefined) return { type: "final", content: "done" };
+    if (typeof next === "string") return parseModelResponse(next);
+    return next;
   }
 
   async close(): Promise<void> {}
 }
 
-describe("parseToolCalls", () => {
-  it("parses a valid tool call", () => {
-    const text = '<tool_call>\n{"name":"read_file","arguments":{"path":"a.ts"}}\n</tool_call>';
-    const calls = parseToolCalls(text);
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.ok).toBe(true);
-    expect(calls[0]?.name).toBe("read_file");
-    expect(calls[0]?.arguments).toEqual({ path: "a.ts" });
-  });
+function toolCall(json: string): string {
+  return `<tool_call>${json}</tool_call>`;
+}
 
-  it("parses multiple tool calls", () => {
-    const text = [
-      '<tool_call>{"name":"list_files","arguments":{}}</tool_call>',
-      '<tool_call>{"name":"read_file","arguments":{"path":"b.ts"}}</tool_call>',
-    ].join("\n");
-    expect(parseToolCalls(text)).toHaveLength(2);
-  });
+let root: string;
+let ws: Workspace;
+let registry: ReturnType<typeof createToolRegistry>;
+let session: Session;
 
-  it("flags malformed JSON", () => {
-    const calls = parseToolCalls("<tool_call>not json</tool_call>");
-    expect(calls[0]?.ok).toBe(false);
-    expect(calls[0]?.error).toMatch(/invalid JSON/);
-  });
-
-  it("flags missing name", () => {
-    const calls = parseToolCalls('<tool_call>{"arguments":{}}</tool_call>');
-    expect(calls[0]?.ok).toBe(false);
-    expect(calls[0]?.error).toMatch(/missing "name"/);
-  });
-
-  it("returns empty when no tool calls present", () => {
-    expect(parseToolCalls("just a normal answer")).toHaveLength(0);
-  });
+beforeEach(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "local-mcp-brain-"));
+  ws = new Workspace(root);
+  registry = createToolRegistry(ws);
+  session = new Session();
+  fs.writeFileSync(path.join(root, "auth.ts"), "export const auth = true;\n");
 });
 
-describe("formatToolResults", () => {
-  it("wraps results in tool_result blocks", () => {
-    const out = formatToolResults([{ name: "read_file", ok: true, result: "hello" }]);
-    expect(out).toContain("<tool_result>");
-    expect(out).toContain('"name": "read_file"');
-    expect(out).toContain('"result": "hello"');
-  });
+afterEach(() => {
+  fs.rmSync(root, { recursive: true, force: true });
 });
+
+function brainWith(model: ModelAdapter): Brain {
+  return new Brain(model, registry, session);
+}
 
 describe("Brain.ask", () => {
-  let root: string;
-  let ws: Workspace;
+  // Test A — final response
+  it("returns the final answer when the model answers without tools", async () => {
+    const model = new FakeModel(["The answer is 42."]);
+    const result = await brainWith(model).ask("what is the answer");
 
-  beforeEach(() => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), "local-mcp-brain-"));
-    ws = new Workspace(root);
-    fs.writeFileSync(path.join(root, "auth.ts"), "export const auth = true;\n");
+    expect(result.status).toBe("completed");
+    expect(result.answer).toBe("The answer is 42.");
+    // The first request injects system context + tool definitions.
+    expect(model.requests[0]?.system).toContain("You are a coding agent");
+    expect(model.requests[0]?.system).toContain("Available tools:");
+    expect(model.requests[0]?.task).toBe("what is the answer");
   });
 
-  afterEach(() => {
-    fs.rmSync(root, { recursive: true, force: true });
-  });
-
-  it("runs the full read -> write -> final-answer loop", async () => {
-    const chatbot = new FakeChatbot([
-      // First response: request a read.
-      '<tool_call>{"name":"read_file","arguments":{"path":"auth.ts"}}</tool_call>',
-      // Second response: request a write based on what it read.
-      '<tool_call>{"name":"write_file","arguments":{"path":"auth.ts","content":"export const auth = false;\\n"}}</tool_call>',
-      // Third response: final answer.
-      "I fixed the authentication flag in auth.ts.",
+  // Test B — one tool call
+  it("executes a single read_file call and returns the result to the model", async () => {
+    const model = new FakeModel([
+      toolCall('{"id":"call_1","name":"read_file","arguments":{"path":"auth.ts"}}'),
+      "read complete",
     ]);
-    const brain = new Brain(chatbot, ws, new Session());
+    const result = await brainWith(model).ask("read auth.ts");
 
-    const answer = await brain.ask("Fix the auth flag");
-
-    expect(answer).toBe("I fixed the authentication flag in auth.ts.");
-    expect(chatbot.messages).toHaveLength(3);
-    // The first message contains the system prompt plus the task.
-    expect(chatbot.messages[0]).toContain("You are a coding agent");
-    expect(chatbot.messages[0]).toContain("Fix the auth flag");
-    // The second message carries the tool result.
-    expect(chatbot.messages[1]).toContain("auth = true");
-    // The file was actually written.
-    expect(ws.readFile("auth.ts")).toBe("export const auth = false;\n");
+    expect(result.status).toBe("completed");
+    expect(result.answer).toBe("read complete");
+    expect(model.requests).toHaveLength(2);
+    // The tool result was fed back to the model.
+    expect(model.requests[1]?.task).toContain('"id": "call_1"');
+    expect(model.requests[1]?.task).toContain("auth = true");
+    // No system re-injection on the second turn.
+    expect(model.requests[1]?.system).toBe("");
   });
 
-  it("feeds tool errors back to the chatbot instead of crashing", async () => {
-    const chatbot = new FakeChatbot([
-      '<tool_call>{"name":"read_file","arguments":{"path":"../outside.ts"}}</tool_call>',
-      "I could not access that file.",
+  // Test C — multi-step loop (list -> search -> write -> final)
+  it("runs a multi-step read/search/write loop before the final answer", async () => {
+    fs.writeFileSync(path.join(root, "note.txt"), "the bug is here\n");
+    const model = new FakeModel([
+      toolCall('{"id":"call_1","name":"list_files","arguments":{}}'),
+      toolCall('{"id":"call_2","name":"search_files","arguments":{"query":"bug"}}'),
+      toolCall('{"id":"call_3","name":"write_file","arguments":{"path":"fix.txt","content":"fixed"}}'),
+      "all done",
     ]);
-    const brain = new Brain(chatbot, ws, new Session());
+    const result = await brainWith(model).ask("fix the bug");
 
-    const answer = await brain.ask("Read outside");
-    expect(answer).toBe("I could not access that file.");
-    expect(chatbot.messages[1]).toContain("path traversal");
+    expect(result.status).toBe("completed");
+    expect(result.answer).toBe("all done");
+    expect(model.requests).toHaveLength(4);
+    // The write actually happened, via the Brain's registry.
+    expect(ws.readFile("fix.txt")).toBe("fixed");
+    // Search result flowed through the loop.
+    expect(model.requests[2]?.task).toContain("bug");
   });
 
-  it("returns immediately when the chatbot answers without tools", async () => {
-    const chatbot = new FakeChatbot(["Nothing to do."]);
-    const brain = new Brain(chatbot, ws, new Session());
-    expect(await brain.ask("ping")).toBe("Nothing to do.");
+  // Test D — unknown tool
+  it("returns a controlled error for an unknown tool", async () => {
+    const model = new FakeModel([
+      toolCall('{"id":"call_1","name":"does_not_exist","arguments":{}}'),
+      "handled",
+    ]);
+    const result = await brainWith(model).ask("do it");
+
+    expect(result.status).toBe("completed");
+    expect(model.requests[1]?.task).toContain("unknown tool: does_not_exist");
+  });
+
+  // Test E — invalid arguments
+  it("rejects invalid tool arguments with a controlled error", async () => {
+    const model = new FakeModel([
+      toolCall('{"id":"call_1","name":"read_file","arguments":{"path":123}}'),
+      "handled",
+    ]);
+    const result = await brainWith(model).ask("read");
+
+    expect(result.status).toBe("completed");
+    expect(model.requests[1]?.task).toContain("invalid arguments");
+  });
+
+  // Test F — tool-loop limit
+  it("stops after MAX_TOOL_ROUNDS and reports max_tool_rounds_exceeded", async () => {
+    const infiniteToolCalls = Array(Brain.MAX_TOOL_ROUNDS + 5).fill(
+      toolCall('{"id":"call_1","name":"list_files","arguments":{}}'),
+    );
+    const model = new FakeModel(infiniteToolCalls);
+    const result = await brainWith(model).ask("loop forever");
+
+    expect(result.status).toBe("max_tool_rounds_exceeded");
+    expect(result.error).toMatch(/max_tool_rounds_exceeded/);
+    expect(model.requests).toHaveLength(Brain.MAX_TOOL_ROUNDS);
+  });
+
+  // Test G — workspace escape (path traversal) stays blocked
+  it("keeps workspace escape blocked even when the model tries", async () => {
+    const model = new FakeModel([
+      toolCall('{"id":"call_1","name":"read_file","arguments":{"path":"../outside.ts"}}'),
+      "blocked",
+    ]);
+    const result = await brainWith(model).ask("escape");
+
+    expect(result.status).toBe("completed");
+    expect(model.requests[1]?.task).toContain("path traversal");
+    // The model never obtained a raw filesystem handle — the Brain mediated.
+    expect(model.requests).toHaveLength(2);
+  });
+
+  it("keeps one conversation across consecutive asks (same session)", async () => {
+    const model = new FakeModel([
+      toolCall('{"id":"call_1","name":"read_file","arguments":{"path":"auth.ts"}}'),
+      "first done",
+      "second done", // second ask answers directly, reusing the conversation
+    ]);
+    const brain = brainWith(model);
+
+    const first = await brain.ask("inspect auth");
+    expect(first.status).toBe("completed");
+    expect(model.requests[0]?.system).toContain("You are a coding agent");
+
+    const second = await brain.ask("now summarize");
+    expect(second.status).toBe("completed");
+    expect(second.answer).toBe("second done");
+    // Second ask does NOT re-inject the system context.
+    expect(model.requests[2]?.system).toBe("");
   });
 });

@@ -2,16 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { chromium, type BrowserContext, type Page } from "playwright";
 import type { SelectorConfig } from "./config.js";
-
-/**
- * A clean abstraction over a web chatbot. All browser automation lives behind
- * this interface so the brain and MCP code never touch Playwright directly.
- */
-export interface ChatbotAdapter {
-  connect(): Promise<void>;
-  sendMessage(message: string): Promise<string>;
-  close(): Promise<void>;
-}
+import {
+  parseModelResponse,
+  type ModelAdapter,
+  type ModelRequest,
+  type ModelResponse,
+} from "./protocol.js";
 
 export interface ChatbotOptions {
   url: string;
@@ -22,17 +18,14 @@ export interface ChatbotOptions {
 }
 
 /**
- * Playwright-based chatbot adapter using a persistent browser profile so
- * authentication (logged-in cookies, etc.) is reused between runs.
- *
- * The concrete DOM interaction is intentionally small and localized here.
- * Selectors are configurable because every chatbot differs; defaults target a
- * generic ChatGPT-style layout.
+ * Playwright-based model adapter. This is the ONLY place that knows about the
+ * browser: launch, DOM selectors, waits, and response extraction. It presents a
+ * model-like abstraction (`ModelAdapter`) to the Brain and translates the raw
+ * assistant text into a structured `ModelResponse`.
  */
-export class PlaywrightChatbotAdapter implements ChatbotAdapter {
+export class PlaywrightChatbotAdapter implements ModelAdapter {
   private context: BrowserContext | null = null;
   private page: Page | null = null;
-  private lastAssistantCount = 0;
 
   constructor(private readonly options: ChatbotOptions) {}
 
@@ -65,7 +58,21 @@ export class PlaywrightChatbotAdapter implements ChatbotAdapter {
     }
   }
 
-  async sendMessage(message: string): Promise<string> {
+  /** Render a ModelRequest into a single chat message and send it. */
+  async send(request: ModelRequest): Promise<ModelResponse> {
+    const text = await this.sendRawMessage(renderMessage(request));
+    return parseModelResponse(text);
+  }
+
+  async close(): Promise<void> {
+    if (this.context) {
+      await this.context.close().catch(() => {});
+      this.context = null;
+    }
+    this.page = null;
+  }
+
+  private async sendRawMessage(message: string): Promise<string> {
     if (!this.page) throw new Error("chatbot is not connected; call connect() first");
 
     const s = this.options.selectors;
@@ -92,14 +99,6 @@ export class PlaywrightChatbotAdapter implements ChatbotAdapter {
     return this.extractAssistantText();
   }
 
-  async close(): Promise<void> {
-    if (this.context) {
-      await this.context.close().catch(() => {});
-      this.context = null;
-    }
-    this.page = null;
-  }
-
   private async countAssistantMessages(): Promise<number> {
     if (!this.page) return 0;
     return this.page.locator(this.options.selectors.assistantMessage).count();
@@ -123,7 +122,7 @@ export class PlaywrightChatbotAdapter implements ChatbotAdapter {
     const start = Date.now();
     while (Date.now() - start < timeout) {
       const count = await page.locator(assistantMessage).count();
-      const generating = stopGenerating ? await page.locator(stopGenerating).count() > 0 : false;
+      const generating = stopGenerating ? (await page.locator(stopGenerating).count()) > 0 : false;
       if (count > beforeCount || generating) break;
       await page.waitForTimeout(250);
     }
@@ -132,10 +131,14 @@ export class PlaywrightChatbotAdapter implements ChatbotAdapter {
     if (stopGenerating) {
       const stop = page.locator(stopGenerating);
       try {
-        await stop.waitFor({ state: "visible", timeout: timeout - (Date.now() - start) }).catch(() => {});
-        await stop.waitFor({ state: "detached", timeout: timeout }).catch(() => {
-          // Fall through to the idle check below if it never detaches.
-        });
+        await stop
+          .waitFor({ state: "visible", timeout: timeout - (Date.now() - start) })
+          .catch(() => {});
+        await stop
+          .waitFor({ state: "detached", timeout: timeout })
+          .catch(() => {
+            // Fall through to the idle check below if it never detaches.
+          });
       } catch {
         // ignore; idle check below is the final guard
       }
@@ -170,4 +173,12 @@ export class PlaywrightChatbotAdapter implements ChatbotAdapter {
     const text = await messages.nth(count - 1).innerText();
     return text.trim();
   }
+}
+
+/** Render a ModelRequest into the plain-text message typed into the chatbox. */
+function renderMessage(request: ModelRequest): string {
+  const parts: string[] = [];
+  if (request.system.trim() !== "") parts.push(request.system);
+  parts.push(request.task);
+  return parts.join("\n\n---\n\n");
 }

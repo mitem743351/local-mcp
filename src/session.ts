@@ -3,46 +3,42 @@ import { randomUUID } from "node:crypto";
 /**
  * In-memory session state.
  *
- * For this prototype there is exactly one active chatbot conversation per MCP
- * process. The session simply tracks that conversation's identity and a small
- * event log so consecutive `ask` calls continue the same chat.
- *
- * There is no persistence: restarting the MCP process starts a fresh session.
+ * One MCP process == one session == one model conversation. Consecutive `ask`
+ * calls continue the same conversation. There is no persistence: restarting the
+ * process starts a fresh session.
  */
+export interface ToolHistoryEntry {
+  toolCallId: string;
+  tool: string;
+  status: "success" | "error";
+  at: Date;
+}
+
 export class Session {
   readonly id: string;
   readonly createdAt: Date;
-  /** Number of tasks issued against this session. */
+
+  /** Number of tasks (ask calls) issued against this session. */
   taskCount = 0;
-  /** Whether the chatbot connection has been established. */
+
+  /** Conversation state: whether the model's system context has been injected. */
+  contextInjected = false;
+
+  /** Whether the model (browser) connection has been established. */
   connected = false;
-  private events: SessionEvent[] = [];
+
+  /** Tool history for this session (bounded in memory). */
+  readonly toolHistory: ToolHistoryEntry[] = [];
 
   constructor() {
     this.id = randomUUID();
     this.createdAt = new Date();
-    this.events = [];
   }
 
-  record(event: SessionEvent): void {
-    this.events.push({ at: new Date(), ...event });
-    // Keep the log bounded.
-    if (this.events.length > 1000) this.events.splice(0, this.events.length - 1000);
+  recordToolCall(entry: Omit<ToolHistoryEntry, "at">): void {
+    this.toolHistory.push({ ...entry, at: new Date() });
+    if (this.toolHistory.length > 1000) {
+      this.toolHistory.splice(0, this.toolHistory.length - 1000);
+    }
   }
 }
-
-export interface SessionEvent {
-  at?: Date;
-  type: SessionEventType;
-  detail?: string;
-}
-
-export type SessionEventType =
-  | "session_created"
-  | "task_received"
-  | "chatbot_request_sent"
-  | "tool_requested"
-  | "tool_executed"
-  | "chatbot_response_received"
-  | "task_completed"
-  | "error";

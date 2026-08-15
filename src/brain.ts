@@ -1,194 +1,145 @@
-import type { ChatbotAdapter } from "./chatbot.js";
-import { Session } from "./session.js";
-import { executeTool, TOOL_NAMES, type ToolResult } from "./tools.js";
-import { Workspace } from "./workspace.js";
 import { log, logError } from "./logger.js";
+import {
+  buildContinuation,
+  buildSystemPrompt,
+  type ModelAdapter,
+  type ModelRequest,
+  type ModelResponse,
+  type ModelToolCall,
+  type ModelToolResult,
+} from "./protocol.js";
+import type { ToolRegistry } from "./registry.js";
+import { Session } from "./session.js";
 
-/**
- * The central control layer. It coordinates the loop between the MCP request,
- * the web chatbot, and the local workspace.
- *
- *   MCP request -> brain -> chatbot -> tool request -> workspace
- *                      ^                                |
- *                      +-------- tool result <----------+
- */
-export class Brain {
-  private systemPromptInjected = false;
+export type AskStatus = "completed" | "max_tool_rounds_exceeded" | "error";
 
-  constructor(
-    private readonly chatbot: ChatbotAdapter,
-    private readonly workspace: Workspace,
-    private readonly session: Session,
-  ) {}
-
-  /** Maximum number of chatbot round-trips before we give up (safety valve). */
-  static readonly MAX_TURNS = 25;
-
-  /**
-   * Run a task end-to-end: inject instructions (once), then alternate between
-   * sending the chatbot messages and executing any tool requests it emits,
-   * until it produces a final answer with no tool calls.
-   */
-  async ask(task: string): Promise<string> {
-    this.session.taskCount += 1;
-    log("task received", { sessionId: this.session.id, task });
-
-    await this.ensureConnected();
-
-    let message: string;
-    if (!this.systemPromptInjected) {
-      message = `${SYSTEM_PROMPT}\n\n---\n\nTask: ${task}`;
-      this.systemPromptInjected = true;
-    } else {
-      message = task;
-    }
-
-    for (let turn = 1; turn <= Brain.MAX_TURNS; turn++) {
-      log("chatbot request sent", { sessionId: this.session.id, turn });
-      const response = await this.chatbot.sendMessage(message).catch((err) => {
-        throw new Error(`chatbot request failed: ${(err as Error).message}`);
-      });
-      log("chatbot response received", { sessionId: this.session.id, turn, length: response.length });
-
-      const calls = parseToolCalls(response);
-      if (calls.length === 0) {
-        log("task completed", { sessionId: this.session.id, turns: turn });
-        return response;
-      }
-
-      const results = calls.map((call) => this.handleToolCall(call));
-      message = formatToolResults(results);
-    }
-
-    const err = new Error(`exceeded ${Brain.MAX_TURNS} chatbot round-trips; aborting`);
-    logError("error", err);
-    throw err;
-  }
-
-  async close(): Promise<void> {
-    await this.chatbot.close();
-    this.session.connected = false;
-  }
-
-  private async ensureConnected(): Promise<void> {
-    if (this.session.connected) return;
-    log("connecting to chatbot", {});
-    await this.chatbot.connect();
-    this.session.connected = true;
-  }
-
-  private handleToolCall(call: ParsedToolCall): ToolResult {
-    if (!call.ok) {
-      logError("error", new Error(`malformed tool request: ${call.error}`), {});
-      return {
-        name: call.name || "(unknown)",
-        ok: false,
-        error: `malformed tool request: ${call.error}. ${TOOL_USAGE_HINT}`,
-      };
-    }
-
-    log("tool requested", { tool: call.name, arguments: call.arguments });
-    const result = executeTool(call.name, call.arguments, this.workspace);
-    log("tool executed", { tool: call.name, ok: result.ok });
-    return result;
-  }
-}
-
-interface ParsedToolCall {
-  ok: boolean;
-  name: string;
-  arguments: unknown;
+export interface AskResult {
+  status: AskStatus;
+  answer: string;
   error?: string;
 }
 
 /**
- * Extract `<tool_call>…</tool_call>` blocks from chatbot output. A small,
- * regex-based parser — intentionally not a full JSON schema framework.
+ * The MCP Brain — the central control layer.
+ *
+ * It independently owns:
+ *   - the local workspace (via the tool registry)
+ *   - tool definitions and tool execution
+ *   - session state
+ *   - model interaction and orchestration
+ *
+ * The model (web chatbot) is only a backend. It receives a ModelRequest and
+ * returns a ModelResponse; it never touches MCP or the filesystem directly.
+ *
+ *   ask(task)
+ *     → build model request (system + tool definitions)
+ *     → send to model
+ *     → parse model response
+ *       ├─ final        → return answer
+ *       └─ tool_call(s) → validate → execute via registry → send results → repeat
  */
-export function parseToolCalls(text: string): ParsedToolCall[] {
-  const calls: ParsedToolCall[] = [];
-  const regex = /<tool_call>([\s\S]*?)<\/tool_call>/g;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(text)) !== null) {
-    const raw = (match[1] ?? "").trim();
-    try {
-      const parsed = JSON.parse(raw) as { name?: unknown; arguments?: unknown };
-      const name = typeof parsed.name === "string" ? parsed.name : "";
-      const args = parsed.arguments ?? {};
-      if (name === "") {
-        calls.push({ ok: false, name: "", arguments: args, error: "missing \"name\" field" });
-      } else if (typeof args !== "object" || args === null || Array.isArray(args)) {
-        calls.push({ ok: false, name, arguments: args, error: "\"arguments\" must be a JSON object" });
-      } else {
-        calls.push({ ok: true, name, arguments: args });
+export class Brain {
+  /** Maximum number of tool round-trips before we give up (safety valve). */
+  static readonly MAX_TOOL_ROUNDS = 20;
+
+  constructor(
+    private readonly model: ModelAdapter,
+    private readonly registry: ToolRegistry,
+    private readonly session: Session,
+  ) {}
+
+  async ask(task: string): Promise<AskResult> {
+    this.session.taskCount += 1;
+    log("task_received", { sessionId: this.session.id, task });
+
+    await this.ensureConnected();
+
+    let request = this.buildRequest(task);
+
+    for (let round = 1; round <= Brain.MAX_TOOL_ROUNDS; round++) {
+      log("model_request", { sessionId: this.session.id, round });
+
+      let response: ModelResponse;
+      try {
+        response = await this.model.send(request);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        logError("error", err, { sessionId: this.session.id, round });
+        return { status: "error", answer: "", error: `model request failed: ${message}` };
       }
+      log("model_response", { sessionId: this.session.id, round, type: response.type });
+
+      if (response.type === "final") {
+        log("task_completed", { sessionId: this.session.id, rounds: round });
+        return { status: "completed", answer: response.content };
+      }
+
+      const results: ModelToolResult[] = [];
+      for (const call of response.toolCalls) {
+        results.push(call.error ? this.toolCallError(call) : await this.executeToolCall(call));
+      }
+
+      request = { system: "", task: buildContinuation(results), tools: [] };
+    }
+
+    const message =
+      `max_tool_rounds_exceeded: model did not produce a final answer within ` +
+      `${Brain.MAX_TOOL_ROUNDS} tool rounds`;
+    logError("max_tool_rounds_exceeded", new Error(message), { sessionId: this.session.id });
+    return { status: "max_tool_rounds_exceeded", answer: "", error: message };
+  }
+
+  async close(): Promise<void> {
+    await this.model.close();
+    this.session.connected = false;
+  }
+
+  /** Inject the system context (with tool definitions) on the first turn only. */
+  private buildRequest(task: string): ModelRequest {
+    if (!this.session.contextInjected) {
+      this.session.contextInjected = true;
+      const tools = this.registry.definitions();
+      return { system: buildSystemPrompt(tools), task, tools };
+    }
+    return { system: "", task, tools: [] };
+  }
+
+  private async ensureConnected(): Promise<void> {
+    if (this.session.connected) return;
+    log("connecting to model", { sessionId: this.session.id });
+    await this.model.connect();
+    this.session.connected = true;
+  }
+
+  /** Convert a malformed tool call into a controlled error result. */
+  private toolCallError(call: ModelToolCall): ModelToolResult {
+    log("tool_call", {
+      sessionId: this.session.id,
+      toolCallId: call.id,
+      tool: call.name || "(unknown)",
+      malformed: true,
+    });
+    this.session.recordToolCall({
+      toolCallId: call.id,
+      tool: call.name || "(unknown)",
+      status: "error",
+    });
+    return { id: call.id, name: call.name, result: null, error: `malformed tool request: ${call.error}` };
+  }
+
+  /** Validate + execute a tool call through the registry. */
+  private async executeToolCall(call: ModelToolCall): Promise<ModelToolResult> {
+    log("tool_call", { sessionId: this.session.id, toolCallId: call.id, tool: call.name });
+    try {
+      const result = await this.registry.execute(call.name, call.arguments);
+      this.session.recordToolCall({ toolCallId: call.id, tool: call.name, status: "success" });
+      log("tool_result", { sessionId: this.session.id, toolCallId: call.id, tool: call.name, ok: true });
+      return { id: call.id, name: call.name, result };
     } catch (err) {
-      calls.push({
-        ok: false,
-        name: "",
-        arguments: {},
-        error: `invalid JSON: ${(err as Error).message}`,
-      });
+      const message = err instanceof Error ? err.message : String(err);
+      this.session.recordToolCall({ toolCallId: call.id, tool: call.name, status: "error" });
+      log("tool_result", { sessionId: this.session.id, toolCallId: call.id, tool: call.name, ok: false });
+      return { id: call.id, name: call.name, result: null, error: message };
     }
   }
-  return calls;
 }
-
-/** Serialize tool results back to the chatbot in a parseable block. */
-export function formatToolResults(results: ToolResult[]): string {
-  const blocks = results
-    .map((r) => JSON.stringify(r, null, 2))
-    .map((json) => `<tool_result>\n${json}\n</tool_result>`)
-    .join("\n\n");
-  return (
-    "Here are the results of your tool requests. Continue based on this output, " +
-    `and use further tool requests if you need more information.\n\n${blocks}`
-  );
-}
-
-const TOOL_USAGE_HINT =
-  "Use exactly <tool_call>{ \"name\": \"...\", \"arguments\": { ... } }</tool_call>.";
-
-const SYSTEM_PROMPT = `You are a coding agent operating through a local MCP controller.
-
-You do not directly access the user's filesystem.
-
-You have access to project tools through the controller:
-
-- list_files
-- read_file
-- write_file
-- search_files
-
-When you need information or need to modify files, request the appropriate tool.
-
-Inspect the existing project before making changes.
-
-Do not invent file contents.
-
-Do not claim that a file was modified unless the controller confirms the write operation.
-
-Do not claim tests passed because you reasoned they should pass; testing is not available yet.
-
-When the task is complete, provide a concise summary of what you changed.
-
-For tool requests, use exactly:
-
-<tool_call>
-{
-  "name": "TOOL_NAME",
-  "arguments": { ... }
-}
-</tool_call>
-
-Do not put normal explanatory text inside the tool_call block.
-
-The controller will respond with tool results in <tool_result>...</tool_result> blocks.
-
-Tool arguments:
-- list_files: { "path": "optional relative path" }
-- read_file: { "path": "relative path" }
-- write_file: { "path": "relative path", "content": "full file contents" }
-- search_files: { "query": "text", "path": "optional relative path" }
-
-Available tools: ${TOOL_NAMES.join(", ")}.`;

@@ -1,32 +1,49 @@
 # local-mcp-web-agent
 
-A small local developer tool that makes a **web-based AI chatbot** act as the
-underlying coding model, with a **local MCP server** as the central "brain"
-between your MCP client, the chatbot, and a local project folder.
+A small local developer tool where **MCP is the central brain** and a
+**web-based AI chatbot is only the model backend**. The Brain owns the
+workspace, the tools, the session, and the orchestration; the chatbot just
+answers prompts through a narrow, internal model protocol.
 
+## Architecture
+
+The core principle of this design:
+
+- **MCP = central brain / control plane**
+- **Web chatbot = model backend** (it does *not* speak MCP)
+- **Workspace = environment** (sandboxed to a single root)
+- **Tool registry = capability boundary** (the only way files are touched)
+
+```text
+MCP Client
+    |
+    | MCP (stdio)
+    v
+MCP Brain
+    |
+    +---- Model Adapter ----> Web Chatbot  (model backend only)
+    |
+    +---- Tool Registry
+             |
+             +---- Workspace  (filesystem + search)
 ```
-MCP Client / IDE
-        |
-        | MCP (stdio)
-        v
-+-----------------------------+
-|       LOCAL MCP BRAIN       |
-|  session / state            |
-|  task orchestration         |
-|  model communication        |
-|  tool routing               |
-|  workspace access           |
-+-------------+---------------+
-              |
-              +--------------------+
-              |                    |
-              v                    v
-      Web Chatbot Adapter     Local Workspace
-      (Playwright)            (project files)
-              |
-              v
-        Web AI Chatbot
+
+Two distinct protocols are involved, and they never mix:
+
+```text
+MCP protocol            (client <-> Brain)
+    ↓
+Brain
+    ↓
+Internal model protocol (<tool_call> / <tool_result>)
+    ↓
+Web chatbot
 ```
+
+The Brain translates between them. The web chatbot does **not** speak MCP and
+never sees MCP concepts — it receives tool definitions, requests tool calls,
+and reads tool results. The Brain validates and executes every tool call
+against the registry, which is the only path to the filesystem.
 
 This is a **first vertical slice**: functional and understandable, not
 feature-rich. It deliberately avoids an HTTP API, a database, Docker, git
@@ -157,24 +174,28 @@ and `search_files`.
 ask("Inspect the project and fix the bug in src/auth.ts")
 ```
 
-This coordinates the full loop:
+The Brain coordinates the full loop:
 
 ```text
 ask(...)
    ↓
-Brain sends the task to the web chatbot
+Brain builds a ModelRequest (system prompt + tool definitions + task)
    ↓
-Chatbot requests read_file("src/auth.ts")
+Model Adapter sends it to the web chatbot
    ↓
-Brain reads the local file and returns it as <tool_result>
+Chatbot replies with <tool_call> read_file("src/auth.ts")
    ↓
-Chatbot requests write_file("src/auth.ts", ...)
+Brain parses the response, validates it, executes via ToolRegistry
    ↓
-Brain writes the local file
+Brain sends the result back as <tool_result>
    ↓
-Chatbot returns a final summary
+Chatbot replies with <tool_call> write_file("src/auth.ts", ...)
    ↓
-ask returns the summary to the MCP client
+Brain executes the write via ToolRegistry
+   ↓
+Chatbot returns a final summary (plain text)
+   ↓
+Brain returns the summary to the MCP client
 ```
 
 ## 8. Example coding workflow
@@ -227,7 +248,7 @@ the root. The following are rejected:
   in a text input, replying with assistant messages.
 - The chatbot can be instructed (via the injected system prompt) to emit the
   `<tool_call>…</tool_call>` protocol. This is a cooperative, prompt-driven
-  protocol rather than a formal function-calling API.
+  internal protocol rather than a formal function-calling API.
 - Authentication is done by a human once, through a persistent browser profile.
 - One `WORKSPACE_ROOT` per server process.
 - English is the assumed chatbot language for the protocol instructions.
@@ -237,17 +258,18 @@ the root. The following are rejected:
 ```text
 local-mcp-web-agent/
 ├── src/
-│   ├── index.ts      # MCP server entry point; tool registration; stdio transport
-│   ├── brain.ts      # central coordination: task -> chatbot <-> workspace loop
-│   ├── chatbot.ts    # ChatbotAdapter interface + Playwright implementation
+│   ├── index.ts      # MCP server entry point (ask + backward-compatible tools)
+│   ├── brain.ts      # central control: owns registry, session, model loop
+│   ├── protocol.ts   # internal model protocol: types, parser, serializer, prompt
+│   ├── registry.ts   # ToolRegistry: canonical tool definitions + execution
+│   ├── chatbot.ts    # ModelAdapter (Playwright) — the only browser-aware code
 │   ├── workspace.ts  # sandboxed local file operations
-│   ├── session.ts    # in-memory session state
-│   ├── tools.ts      # tool schemas (Zod) + shared executor
+│   ├── session.ts    # in-memory session state (conversation + tool history)
 │   ├── config.ts     # config loading (env + config.json + defaults)
 │   └── logger.ts     # structured stderr logging
 ├── examples/
 │   └── mock-chatbot.html  # optional test double for the web chatbot
-├── tests/            # vitest tests (workspace, tools, brain)
+├── tests/            # vitest tests (workspace, registry, protocol, brain)
 ├── package.json
 ├── tsconfig.json
 ├── .env.example

@@ -6,22 +6,9 @@ import { Brain } from "./brain.js";
 import { PlaywrightChatbotAdapter } from "./chatbot.js";
 import { loadConfig } from "./config.js";
 import { log, logError } from "./logger.js";
+import { createToolRegistry } from "./registry.js";
 import { Session } from "./session.js";
-import {
-  executeTool,
-  ListFilesArgs,
-  ReadFileArgs,
-  SearchFilesArgs,
-  WriteFileArgs,
-  type ToolResult,
-} from "./tools.js";
 import { Workspace } from "./workspace.js";
-
-/** Convert an internal ToolResult into an MCP tool result. */
-function toMcpResult(result: ToolResult) {
-  const text = result.ok ? result.result ?? "" : result.error ?? "unknown error";
-  return { content: [{ type: "text" as const, text }], isError: !result.ok };
-}
 
 async function run(): Promise<void> {
   let config;
@@ -46,7 +33,9 @@ async function run(): Promise<void> {
   const session = new Session();
   log("session created", { sessionId: session.id, workspaceRoot: workspace.root });
 
-  const chatbot = new PlaywrightChatbotAdapter({
+  const registry = createToolRegistry(workspace);
+
+  const model = new PlaywrightChatbotAdapter({
     url: config.chatbotUrl,
     profileDir: config.playwrightProfileDir,
     headless: config.headless,
@@ -54,75 +43,55 @@ async function run(): Promise<void> {
     selectors: config.selectors,
   });
 
-  const brain = new Brain(chatbot, workspace, session);
+  const brain = new Brain(model, registry, session);
 
   const server = new McpServer({
     name: "local-mcp-web-agent",
     version: "0.1.0",
   });
 
-  // Main entry point: coordinate the whole interaction via the brain.
+  // Primary agent interface: the Brain orchestrates everything.
   server.registerTool(
     "ask",
     {
       title: "Ask the coding agent",
       description:
-        "Send a coding/task request to the web chatbot, which can inspect and " +
-        "modify the configured workspace through MCP tools.",
+        "Send a coding/task request to the underlying model, which can inspect " +
+        "and modify the configured workspace through the Brain's tool registry.",
       inputSchema: { task: z.string().describe("The coding task to perform.") },
     },
     async ({ task }) => {
-      try {
-        const answer = await brain.ask(task);
-        return { content: [{ type: "text" as const, text: answer }] };
-      } catch (err) {
-        logError("error", err, { sessionId: session.id });
-        const message = err instanceof Error ? err.message : String(err);
-        return { content: [{ type: "text" as const, text: message }], isError: true };
-      }
+      const result = await brain.ask(task);
+      const text = result.answer || result.error || "";
+      return {
+        content: [{ type: "text" as const, text }],
+        isError: result.status !== "completed",
+      };
     },
   );
 
-  // Direct workspace tools (also usable by the chatbot via the brain).
-  server.registerTool(
-    "list_files",
-    {
-      title: "List files",
-      description: "List files and directories inside the configured workspace.",
-      inputSchema: ListFilesArgs.shape,
-    },
-    async (args) => toMcpResult(executeTool("list_files", args, workspace)),
-  );
-
-  server.registerTool(
-    "read_file",
-    {
-      title: "Read file",
-      description: "Return the contents of a file inside the configured workspace.",
-      inputSchema: ReadFileArgs.shape,
-    },
-    async (args) => toMcpResult(executeTool("read_file", args, workspace)),
-  );
-
-  server.registerTool(
-    "write_file",
-    {
-      title: "Write file",
-      description: "Write a file inside the configured workspace.",
-      inputSchema: WriteFileArgs.shape,
-    },
-    async (args) => toMcpResult(executeTool("write_file", args, workspace)),
-  );
-
-  server.registerTool(
-    "search_files",
-    {
-      title: "Search files",
-      description: "Search for text within files inside the configured workspace.",
-      inputSchema: SearchFilesArgs.shape,
-    },
-    async (args) => toMcpResult(executeTool("search_files", args, workspace)),
-  );
+  // Direct workspace tools (backward compatible), sourced from the SAME
+  // canonical registry — no duplicated definitions. The Brain remains the
+  // control point for model-driven actions; these are convenience MCP tools.
+  for (const tool of registry.list()) {
+    server.registerTool(
+      tool.name,
+      {
+        title: tool.name,
+        description: tool.description,
+        inputSchema: tool.inputSchema.shape,
+      },
+      async (args: Record<string, unknown>) => {
+        try {
+          const result = await registry.execute(tool.name, args);
+          return { content: [{ type: "text" as const, text: String(result) }] };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          return { content: [{ type: "text" as const, text: message }], isError: true };
+        }
+      },
+    );
+  }
 
   // Keep the browser closed on clean shutdown.
   const shutdown = async () => {
