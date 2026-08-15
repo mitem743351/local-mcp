@@ -1,0 +1,33 @@
+{
+  "name": "local-mcp-web-agent",
+  "version": "0.1.0",
+  "description": "A local MCP server that drives a web-based AI chatbot as the coding model, with a local workspace as the file backend.",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "local-mcp-web-agent": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "dotenv": "^16.4.5",
+    "playwright": "^1.48.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  }
+}

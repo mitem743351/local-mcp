@@ -1,0 +1,13 @@
+{
+  "chatbotUrl": "https://chat.example.com",
+  "playwrightProfileDir": "./browser-profile",
+  "workspaceRoot": "/absolute/path/to/project",
+  "headless": true,
+  "timeoutMs": 120000,
+  "selectors": {
+    "input": "textarea, div[contenteditable='true']",
+    "submitWithEnter": true,
+    "assistantMessage": "[data-message-author-role='assistant']",
+    "idleMs": 3000
+  }
+}
