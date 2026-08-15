@@ -22,9 +22,8 @@ export const SelectorConfigSchema = z.object({
   assistantMessage: z.string().default("[data-message-author-role='assistant']"),
   /** Optional "stop generating" control: visible while the bot is typing. */
   stopGenerating: z.string().optional(),
-  /** How long the last assistant message must be stable before we consider
-   *  the response finished (ms). Used when no stop-generating control exists. */
-  idleMs: z.number().positive().default(3000),
+  /** Selector whose presence indicates a login/authentication screen. */
+  authIndicator: z.string().default("input[type='password']"),
 });
 
 export const ConfigSchema = z.object({
@@ -36,8 +35,18 @@ export const ConfigSchema = z.object({
   workspaceRoot: z.string().min(1, "WORKSPACE_ROOT is required"),
   /** Run the browser headless. Turn off for interactive authentication. */
   headless: z.boolean().default(true),
-  /** Overall timeout for a single chatbot round-trip (ms). */
+  /** Navigation / page-load timeout (ms). */
   timeoutMs: z.number().positive().default(120_000),
+  /** How long to wait for a complete assistant response (ms). */
+  responseTimeoutMs: z.number().positive().default(120_000),
+  /** Idle window used to decide generation has finished (ms). */
+  idleTimeoutMs: z.number().positive().default(3_000),
+  /** Enable diagnostic logging + debug artifacts (screenshots/html). */
+  debug: z.boolean().default(false),
+  /** Directory for debug artifacts (only written on failure, when debug is on). */
+  debugDir: z.string().default("./.debug"),
+  /** Optional regex matched against the page URL to detect an auth redirect. */
+  authUrlPattern: z.string().optional(),
   selectors: SelectorConfigSchema.default({}),
 });
 
@@ -88,6 +97,11 @@ function collectRaw(): Record<string, unknown> {
   pick("workspaceRoot", process.env.WORKSPACE_ROOT);
   pick("headless", envBoolean("CHATBOT_HEADLESS"));
   pick("timeoutMs", envNumber("CHATBOT_TIMEOUT_MS"));
+  pick("responseTimeoutMs", envNumber("CHATBOT_RESPONSE_TIMEOUT_MS"));
+  pick("idleTimeoutMs", envNumber("CHATBOT_IDLE_TIMEOUT_MS"));
+  pick("debug", envBoolean("DEBUG_CHATBOT"));
+  pick("debugDir", process.env.DEBUG_DIR);
+  pick("authUrlPattern", process.env.CHATBOT_AUTH_URL_PATTERN);
 
   const selectors = (raw.selectors ?? {}) as Record<string, unknown>;
   pick("selectors", {
@@ -98,7 +112,18 @@ function collectRaw(): Record<string, unknown> {
       process.env.CHATBOT_ASSISTANT_SELECTOR ?? selectors.assistantMessage,
     stopGenerating:
       process.env.CHATBOT_STOP_SELECTOR ?? selectors.stopGenerating,
+    authIndicator:
+      process.env.CHATBOT_AUTH_INDICATOR_SELECTOR ?? selectors.authIndicator,
   });
+
+  // Backward compatibility: an older config.json may set "selectors.idleMs".
+  // Treat it as the new top-level idleTimeoutMs when no explicit value exists.
+  if (raw.idleTimeoutMs === undefined) {
+    const legacyIdle = (selectors as Record<string, unknown>).idleMs;
+    if (typeof legacyIdle === "number" && legacyIdle > 0) {
+      raw.idleTimeoutMs = legacyIdle;
+    }
+  }
 
   return raw;
 }

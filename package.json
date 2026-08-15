@@ -12,6 +12,8 @@
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",
     "test": "vitest run",
+    "test:browser": "tsx src/test-browser.ts",
+    "test:browser:loop": "tsx src/test-browser.ts --loop",
     "typecheck": "tsc --noEmit"
   },
   "engines": {

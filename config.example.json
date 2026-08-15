@@ -4,10 +4,14 @@
   "workspaceRoot": "/absolute/path/to/project",
   "headless": true,
   "timeoutMs": 120000,
+  "responseTimeoutMs": 120000,
+  "idleTimeoutMs": 3000,
+  "debug": false,
+  "debugDir": "./.debug",
   "selectors": {
     "input": "textarea, div[contenteditable='true']",
     "submitWithEnter": true,
     "assistantMessage": "[data-message-author-role='assistant']",
-    "idleMs": 3000
+    "authIndicator": "input[type='password']"
   }
 }

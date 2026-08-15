@@ -40,6 +40,11 @@ async function run(): Promise<void> {
     profileDir: config.playwrightProfileDir,
     headless: config.headless,
     timeoutMs: config.timeoutMs,
+    responseTimeoutMs: config.responseTimeoutMs,
+    idleTimeoutMs: config.idleTimeoutMs,
+    debug: config.debug,
+    debugDir: config.debugDir,
+    authUrlPattern: config.authUrlPattern,
     selectors: config.selectors,
   });
 

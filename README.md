@@ -92,14 +92,20 @@ Required values:
 
 Optional values:
 
-| Variable                   | `config.json` key           | Default                              |
-| -------------------------- | --------------------------- | ------------------------------------ |
-| `CHATBOT_HEADLESS`         | `headless`                  | `true`                               |
-| `CHATBOT_TIMEOUT_MS`       | `timeoutMs`                 | `120000`                             |
-| `CHATBOT_INPUT_SELECTOR`   | `selectors.input`           | `textarea, div[contenteditable='true']` |
-| `CHATBOT_SUBMIT_SELECTOR`  | `selectors.submitButton`    | *(none — Enter is used)*             |
-| `CHATBOT_ASSISTANT_SELECTOR` | `selectors.assistantMessage` | `[data-message-author-role='assistant']` |
-| `CHATBOT_STOP_SELECTOR`    | `selectors.stopGenerating`  | *(none — idle detection is used)*    |
+| Variable                    | `config.json` key            | Default                               |
+| --------------------------- | ---------------------------- | ------------------------------------- |
+| `CHATBOT_HEADLESS`          | `headless`                   | `true`                                |
+| `CHATBOT_TIMEOUT_MS`        | `timeoutMs`                  | `120000` (navigation/page load)       |
+| `CHATBOT_RESPONSE_TIMEOUT_MS` | `responseTimeoutMs`        | `120000` (wait for a full reply)      |
+| `CHATBOT_IDLE_TIMEOUT_MS`   | `idleTimeoutMs`              | `3000` (idle window = "finished")     |
+| `DEBUG_CHATBOT`             | `debug`                      | `false` (lifecycle logging + artifacts) |
+| `DEBUG_DIR`                 | `debugDir`                   | `./.debug` (screenshots/html on failure) |
+| `CHATBOT_AUTH_URL_PATTERN`  | `authUrlPattern`             | *(none — regex matched against URL to detect auth)* |
+| `CHATBOT_INPUT_SELECTOR`    | `selectors.input`            | `textarea, div[contenteditable='true']` |
+| `CHATBOT_SUBMIT_SELECTOR`   | `selectors.submitButton`     | *(none — Enter is used)*              |
+| `CHATBOT_ASSISTANT_SELECTOR`| `selectors.assistantMessage` | `[data-message-author-role='assistant']` |
+| `CHATBOT_STOP_SELECTOR`     | `selectors.stopGenerating`   | *(none — idle detection is used)*     |
+| `CHATBOT_AUTH_INDICATOR_SELECTOR` | `selectors.authIndicator` | `input[type='password']`              |
 
 The `WORKSPACE_ROOT` is the single directory the agent can touch. All file
 access is sandboxed to it (see "Workspace security" below).
@@ -216,7 +222,83 @@ inside `WORKSPACE_ROOT` first. The mock follows a scripted read → write →
 final-answer loop using the default selectors, so it exercises the browser
 automation, the brain loop, and the workspace tools end-to-end.
 
-## 9. Known limitations
+## 9. Verification
+
+There are three clearly separated levels of verification. Only the first two run
+in this repository's automated test suite.
+
+### Automated verification
+
+```bash
+npm test            # 60 vitest tests — no browser, no chatbot account
+npm run typecheck   # tsc --noEmit
+npm run build       # compile to dist/
+```
+
+These verify, deterministically and offline:
+
+- **workspace security** — path traversal, absolute paths, symlink escapes;
+- **tool registry** — the four tools, validation, execution, error surfacing;
+- **protocol parser** — `<tool_call>` robustness (whitespace, multiline JSON,
+  multiple calls, malformed JSON, unknown/invalid args);
+- **brain loop** — final response, one tool call, multi-step loop, unknown tool,
+  invalid args, loop limit, workspace escape;
+- **adapter logic** — readiness classification, completion detection
+  (stability state machine), error classification, recovery, and streaming
+  response extraction (via a fake in-memory browser driver).
+
+### Mock browser verification
+
+`tests/browser-integration.test.ts` runs the complete workflow
+
+```text
+request → chatbot → tool_call(read_file) → workspace → tool_result
+→ chatbot → tool_call(write_file) → workspace → tool_result → final answer
+```
+
+through the **real `PlaywrightChatbotAdapter` + `Brain` + `ToolRegistry` +
+`Workspace`**, with a scripted in-memory `BrowserDriver` standing in for the
+browser. `examples/mock-chatbot.html` is the human-viewable equivalent of that
+script, and models **streaming** responses with a "stop" control so the
+adapter's completion detection is exercised.
+
+> This is **not** equivalent to testing the real chatbot. It proves the
+> adapter/brain/tool wiring, not any particular chatbot's DOM.
+
+### Real local verification
+
+Requires the user's own authenticated environment. On your machine:
+
+```text
+1. Configure CHATBOT_URL        (your chatbot's URL)
+2. Configure WORKSPACE_ROOT     (a disposable test directory)
+3. Configure PLAYWRIGHT_PROFILE_DIR
+4. Start with CHATBOT_HEADLESS=false
+5. Log into the chatbot manually (browser opens)
+6. Run: npm run test:browser
+7. If successful, switch to CHATBOT_HEADLESS=true
+8. Connect your MCP client
+9. Run ask(...) against the disposable test project
+```
+
+Concretely:
+
+```bash
+# one-off sanity check (connect + one prompt, expects "PONG")
+npm run test:browser
+
+# full tool loop: the model reads real-browser-test.txt and writes
+# real-browser-test-out.txt via read_file/write_file
+npm run test:browser:loop
+```
+
+Before running `test:browser:loop`, create a file named `real-browser-test.txt`
+inside `WORKSPACE_ROOT`. On success you should observe the model (a) request
+`read_file`, (b) receive the file contents, (c) request `write_file`, and
+(d) confirm — with `real-browser-test-out.txt` appearing in `WORKSPACE_ROOT`
+containing the contents the model wrote.
+
+## 10. Known limitations
 
 - **Single conversation**: one chatbot conversation per MCP process; no
   persistent session storage.
@@ -258,18 +340,20 @@ the root. The following are rejected:
 ```text
 local-mcp-web-agent/
 ├── src/
-│   ├── index.ts      # MCP server entry point (ask + backward-compatible tools)
-│   ├── brain.ts      # central control: owns registry, session, model loop
-│   ├── protocol.ts   # internal model protocol: types, parser, serializer, prompt
-│   ├── registry.ts   # ToolRegistry: canonical tool definitions + execution
-│   ├── chatbot.ts    # ModelAdapter (Playwright) — the only browser-aware code
-│   ├── workspace.ts  # sandboxed local file operations
-│   ├── session.ts    # in-memory session state (conversation + tool history)
-│   ├── config.ts     # config loading (env + config.json + defaults)
-│   └── logger.ts     # structured stderr logging
+│   ├── index.ts         # MCP server entry point (ask + backward-compatible tools)
+│   ├── brain.ts         # central control: owns registry, session, model loop
+│   ├── protocol.ts      # internal model protocol: types, parser, serializer, prompt
+│   ├── registry.ts      # ToolRegistry: canonical tool definitions + execution
+│   ├── chatbot.ts       # ModelAdapter + Playwright driver — the only browser-aware code
+│   ├── workspace.ts     # sandboxed local file operations
+│   ├── session.ts       # in-memory session state (conversation + tool history)
+│   ├── config.ts        # config loading (env + config.json + defaults)
+│   ├── logger.ts        # structured stderr logging
+│   └── test-browser.ts  # manual browser-test command (user-run, not in `npm test`)
 ├── examples/
-│   └── mock-chatbot.html  # optional test double for the web chatbot
-├── tests/            # vitest tests (workspace, registry, protocol, brain)
+│   └── mock-chatbot.html  # optional streaming test double for the web chatbot
+├── tests/               # vitest tests (workspace, registry, protocol, brain,
+│                        #   chatbot adapter, config, mock-browser integration)
 ├── package.json
 ├── tsconfig.json
 ├── .env.example
@@ -280,8 +364,10 @@ local-mcp-web-agent/
 ## Development
 
 ```bash
-npm run typecheck    # tsc --noEmit
-npm test             # vitest run
-npm run build        # compile to dist/
-npm run dev          # run with tsx (no build step)
+npm run typecheck      # tsc --noEmit
+npm test               # vitest run
+npm run build          # compile to dist/
+npm run dev            # run with tsx (no build step)
+npm run test:browser   # USER-run: connect to the real chatbot (requires auth)
+npm run test:browser:loop  # USER-run: full read/write tool loop
 ```

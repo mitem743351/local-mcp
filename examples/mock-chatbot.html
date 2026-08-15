@@ -10,6 +10,7 @@
       [data-message-author-role="user"] { background: #eef2ff; align-self: flex-end; }
       [data-message-author-role="assistant"] { background: #f3f4f6; align-self: flex-start; }
       textarea { width: 100%; box-sizing: border-box; font: inherit; }
+      #stop { display: none; margin-top: 0.4rem; font-size: 0.85rem; color: #555; }
     </style>
   </head>
   <body>
@@ -17,15 +18,17 @@
     <p>
       This is a static test double for <code>local-mcp-web-agent</code>. It speaks the
       <code>&lt;tool_call&gt;</code> / <code>&lt;tool_result&gt;</code> protocol and follows a
-      scripted <em>read → write → final answer</em> loop so you can verify the whole stack
-      without a real chatbot account.
+      scripted <em>read → write → final answer</em> loop, streaming each reply a few words at a
+      time with a visible "stop" control so the adapter's completion detection is exercised.
     </p>
     <div id="conversation"></div>
+    <div id="stop">…generating…</div>
     <textarea id="input" rows="2" placeholder="Type a message and press Enter"></textarea>
 
     <script>
       const conv = document.getElementById("conversation");
       const input = document.getElementById("input");
+      const stop = document.getElementById("stop");
 
       function addMessage(role, text) {
         const el = document.createElement("div");
@@ -33,6 +36,7 @@
         el.textContent = text;
         conv.appendChild(el);
         input.scrollIntoView();
+        return el;
       }
 
       input.addEventListener("keydown", (event) => {
@@ -46,25 +50,34 @@
         }
       });
 
+      function pickReply(text) {
+        if (text.includes("You are a coding agent")) {
+          return '<tool_call>\n{"id":"call_1","name":"read_file","arguments":{"path":"demo.txt"}}\n</tool_call>';
+        } else if (text.includes("read_file") && text.includes("<tool_result>")) {
+          return '<tool_call>\n{"id":"call_2","name":"write_file","arguments":{"path":"demo.txt","content":"updated by the mock agent\\n"}}\n</tool_call>';
+        } else if (text.includes("write_file") && text.includes("<tool_result>")) {
+          return "Done. I read demo.txt through the controller and wrote an updated version back to the workspace.";
+        } else if (text.includes("PONG")) {
+          return "PONG";
+        }
+        return "Done.";
+      }
+
       function respond(text) {
-        // Simulate a short "thinking" delay before answering.
-        setTimeout(() => {
-          let reply;
-          if (text.includes("You are a coding agent")) {
-            // First turn: the injected system prompt + task. Request a read.
-            reply =
-              '<tool_call>\n{"id":"call_1","name":"read_file","arguments":{"path":"demo.txt"}}\n</tool_call>';
-          } else if (text.includes("read_file") && text.includes("<tool_result>")) {
-            reply =
-              '<tool_call>\n{"id":"call_2","name":"write_file","arguments":{"path":"demo.txt","content":"updated by the mock agent\\n"}}\n</tool_call>';
-          } else if (text.includes("write_file") && text.includes("<tool_result>")) {
-            reply =
-              "Done. I read demo.txt through the controller and wrote an updated version back to the workspace.";
-          } else {
-            reply = "Done.";
+        const reply = pickReply(text);
+        const words = reply.split(/(?<=\s)/); // keep whitespace
+        const el = addMessage("assistant", "");
+        stop.style.display = "block";
+        let i = 0;
+        const timer = setInterval(() => {
+          if (i >= words.length) {
+            clearInterval(timer);
+            stop.style.display = "none";
+            return;
           }
-          addMessage("assistant", reply);
-        }, 400);
+          el.textContent += words[i];
+          i += 1;
+        }, 60);
       }
     </script>
   </body>
