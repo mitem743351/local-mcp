@@ -1,12 +1,15 @@
 #!/usr/bin/env node
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { z } from "zod";
-import { createApiServer, type ApiServer } from "./api/server.js";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { loadConfig } from "./config.js";
 import { log, logError } from "./logger.js";
-import { Runtime } from "./runtime.js";
-import { Session } from "./session.js";
+import { createToolRegistry } from "./registry.js";
+import {
+  createMcpServer,
+  startHttpTransport,
+  startStdioTransport,
+  type HttpHandle,
+} from "./server.js";
+import { Workspace } from "./workspace.js";
 
 async function run(): Promise<void> {
   let config;
@@ -20,87 +23,42 @@ async function run(): Promise<void> {
     process.exit(1);
   }
 
-  let runtime: Runtime;
+  let workspace: Workspace;
   try {
-    runtime = new Runtime({ config });
+    workspace = new Workspace(config.workspaceRoot);
   } catch (err) {
     logError("error", err);
     process.exit(1);
   }
 
-  const session = new Session();
-  log("session created", { sessionId: session.id, workspaceRoot: runtime.workspace.root });
+  // One shared tool registry (and workspace) behind any number of transports.
+  const registry = createToolRegistry(workspace);
+  log("mcp server initialized", { workspaceRoot: workspace.root, transport: config.transport });
 
-  const { brain } = runtime.createBrain(session);
-  const registry = runtime.registry;
+  // Each transport needs its own McpServer instance (a single McpServer binds
+  // exactly one transport), but they all share the same tool registry.
+  const servers: McpServer[] = [];
+  let http: HttpHandle | null = null;
 
-  const server = new McpServer({
-    name: "local-mcp-web-agent",
-    version: "0.1.0",
-  });
-
-  // Primary agent interface: the Brain orchestrates everything.
-  server.registerTool(
-    "ask",
-    {
-      title: "Ask the coding agent",
-      description:
-        "Send a coding/task request to the underlying model, which can inspect " +
-        "and modify the configured workspace through the Brain's tool registry.",
-      inputSchema: { task: z.string().describe("The coding task to perform.") },
-    },
-    async ({ task }) => {
-      const result = await brain.ask(task);
-      const text = result.answer || result.error || "";
-      return {
-        content: [{ type: "text" as const, text }],
-        isError: result.status !== "completed",
-      };
-    },
-  );
-
-  // Direct workspace tools (backward compatible), sourced from the SAME
-  // canonical registry — no duplicated definitions.
-  for (const tool of registry.list()) {
-    server.registerTool(
-      tool.name,
-      {
-        title: tool.name,
-        description: tool.description,
-        inputSchema: tool.inputSchema.shape,
-      },
-      async (args: Record<string, unknown>) => {
-        try {
-          const result = await registry.execute(tool.name, args);
-          return { content: [{ type: "text" as const, text: String(result) }] };
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          return { content: [{ type: "text" as const, text: message }], isError: true };
-        }
-      },
-    );
+  if (config.transport === "stdio" || config.transport === "both") {
+    const server = createMcpServer(registry);
+    servers.push(server);
+    await startStdioTransport(server);
   }
 
-  // Optional OpenAI-compatible HTTP API (same Brain, same runtime).
-  let api: ApiServer | null = null;
-  if (config.openaiCompatEnabled) {
-    api = createApiServer({ config, runtime });
-    await api.start();
+  if (config.transport === "http" || config.transport === "both") {
+    const server = createMcpServer(registry);
+    servers.push(server);
+    http = await startHttpTransport(server, config);
   }
 
-  // Keep the browser and API closed on clean shutdown.
   const shutdown = async () => {
-    if (api) await api.close().catch(() => {});
-    await brain.close().catch(() => {});
-    await server.close().catch(() => {});
+    if (http) await http.close().catch(() => {});
+    for (const server of servers) await server.close().catch(() => {});
     process.exit(0);
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
-
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
-  log("MCP server ready", { sessionId: session.id });
 }
 
 run().catch((err) => {

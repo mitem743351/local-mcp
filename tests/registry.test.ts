@@ -45,15 +45,4 @@ describe("ToolRegistry", () => {
       /path traversal/,
     );
   });
-
-  it("exposes model definitions without execution capability", () => {
-    const defs = registry.definitions();
-    expect(defs).toHaveLength(4);
-    for (const def of defs) {
-      expect(def).toHaveProperty("name");
-      expect(def).toHaveProperty("description");
-      expect(def).toHaveProperty("inputSchema");
-      expect(def).not.toHaveProperty("execute");
-    }
-  });
 });

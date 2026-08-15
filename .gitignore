@@ -1,7 +1,5 @@
 node_modules/
 dist/
-browser-profile/
-.debug/
 .env
 config.json
 *.log

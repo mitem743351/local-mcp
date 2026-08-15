@@ -1,23 +1,8 @@
 {
-  "chatbotUrl": "https://chat.example.com",
-  "playwrightProfileDir": "./browser-profile",
   "workspaceRoot": "/absolute/path/to/project",
-  "headless": true,
-  "timeoutMs": 120000,
-  "responseTimeoutMs": 120000,
-  "idleTimeoutMs": 3000,
-  "debug": false,
-  "debugDir": "./.debug",
-  "selectors": {
-    "input": "textarea, div[contenteditable='true']",
-    "submitWithEnter": true,
-    "assistantMessage": "[data-message-author-role='assistant']",
-    "authIndicator": "input[type='password']"
-  },
-  "openaiCompatEnabled": false,
-  "openaiCompatHost": "127.0.0.1",
-  "openaiCompatPort": 8080,
-  "modelId": "qwen-web",
-  "apiKey": "local",
-  "allowNoAuth": false
+  "transport": "stdio",
+  "httpHost": "127.0.0.1",
+  "httpPort": 8080,
+  "apiKey": "change-me",
+  "allowUnauthenticated": false
 }

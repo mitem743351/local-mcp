@@ -1,39 +1,33 @@
 import { describe, expect, it } from "vitest";
-import { ConfigSchema, SelectorConfigSchema } from "../src/config.js";
+import { ConfigSchema } from "../src/config.js";
 
-describe("SelectorConfigSchema (browser selectors)", () => {
-  it("provides defaults for input, submit, assistant, and auth selectors", () => {
-    const s = SelectorConfigSchema.parse({});
-    expect(s.input).toBe("textarea, div[contenteditable='true']");
-    expect(s.submitWithEnter).toBe(true);
-    expect(s.assistantMessage).toContain("assistant");
-    expect(s.authIndicator).toBe("input[type='password']");
-  });
-
-  it("allows overriding selectors", () => {
-    const s = SelectorConfigSchema.parse({ input: "#prompt", stopGenerating: "#stop" });
-    expect(s.input).toBe("#prompt");
-    expect(s.stopGenerating).toBe("#stop");
-  });
-});
-
-describe("ConfigSchema (browser configuration)", () => {
-  it("fills response/idle/debug defaults", () => {
-    const c = ConfigSchema.parse({ chatbotUrl: "https://x", workspaceRoot: "/w" });
-    expect(c.timeoutMs).toBe(120_000);
-    expect(c.responseTimeoutMs).toBe(120_000);
-    expect(c.idleTimeoutMs).toBe(3_000);
-    expect(c.debug).toBe(false);
-    expect(c.debugDir).toBe("./.debug");
-    expect(c.headless).toBe(true);
-    expect(c.playwrightProfileDir).toBe("./browser-profile");
-  });
-
-  it("rejects config missing chatbotUrl", () => {
-    expect(() => ConfigSchema.parse({ workspaceRoot: "/w" })).toThrow();
+describe("ConfigSchema", () => {
+  it("defaults to stdio transport on loopback", () => {
+    const c = ConfigSchema.parse({ workspaceRoot: "/w" });
+    expect(c.transport).toBe("stdio");
+    expect(c.httpHost).toBe("127.0.0.1");
+    expect(c.httpPort).toBe(8080);
+    expect(c.apiKey).toBeUndefined();
+    expect(c.allowUnauthenticated).toBe(false);
   });
 
   it("rejects config missing workspaceRoot", () => {
-    expect(() => ConfigSchema.parse({ chatbotUrl: "https://x" })).toThrow();
+    expect(() => ConfigSchema.parse({})).toThrow();
+  });
+
+  it("accepts http transport and a bearer key", () => {
+    const c = ConfigSchema.parse({
+      workspaceRoot: "/w",
+      transport: "http",
+      apiKey: "secret",
+      httpPort: 9000,
+    });
+    expect(c.transport).toBe("http");
+    expect(c.apiKey).toBe("secret");
+    expect(c.httpPort).toBe(9000);
+  });
+
+  it("rejects an invalid transport value", () => {
+    expect(() => ConfigSchema.parse({ workspaceRoot: "/w", transport: "tcp" })).toThrow();
   });
 });

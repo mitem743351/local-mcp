@@ -1,34 +1,30 @@
 import { z } from "zod";
-import type { ModelToolDefinition } from "./protocol.js";
 import { Workspace, type SearchMatch, type WorkspaceEntry } from "./workspace.js";
 
 /**
- * A canonical tool owned by the Brain. A single definition drives every path:
- *
- *   1. MCP tool exposure        (inputSchema.shape)
- *   2. model-facing description (description + inputSchema)
- *   3. tool-call validation     (inputSchema parsed centrally by the registry)
- *   4. tool execution           (execute)
+ * A canonical tool owned by the MCP server. One definition drives the MCP tool
+ * schema (inputSchema.shape), validation (safeParse), and execution (execute).
  */
-export interface AgentTool<TSchema extends z.ZodTypeAny = z.ZodTypeAny> {
+export interface AgentTool {
   name: string;
   description: string;
-  inputSchema: TSchema;
-  execute(args: z.infer<TSchema>): unknown | Promise<unknown>;
+  inputSchema: z.ZodObject<Record<string, z.ZodTypeAny>>;
+  // `args` has already been validated by the registry before execution.
+  execute(args: any): unknown | Promise<unknown>;
 }
 
-/** The Brain's tool registry: the capability boundary of the system. */
+/** The MCP server's tool registry: the capability boundary of the system. */
 export class ToolRegistry {
-  private tools = new Map<string, AgentTool<any>>();
+  private tools = new Map<string, AgentTool>();
 
-  register<T extends z.ZodTypeAny>(tool: AgentTool<T>): void {
+  register(tool: AgentTool): void {
     if (this.tools.has(tool.name)) {
       throw new Error(`duplicate tool registration: ${tool.name}`);
     }
     this.tools.set(tool.name, tool);
   }
 
-  get(name: string): AgentTool<any> | undefined {
+  get(name: string): AgentTool | undefined {
     return this.tools.get(name);
   }
 
@@ -36,23 +32,13 @@ export class ToolRegistry {
     return [...this.tools.keys()];
   }
 
-  list(): AgentTool<any>[] {
+  list(): AgentTool[] {
     return [...this.tools.values()];
-  }
-
-  /** Model-facing projections (no execution capability leaks to the model). */
-  definitions(): ModelToolDefinition[] {
-    return this.list().map((t) => ({
-      name: t.name,
-      description: t.description,
-      inputSchema: t.inputSchema,
-    }));
   }
 
   /**
    * Validate and execute a tool call by name. Throws on unknown tool, invalid
-   * arguments, or execution failure so callers can translate to a controlled
-   * error result (the Brain) or an MCP error (the MCP surface).
+   * arguments, or execution failure; callers translate that into an MCP error.
    */
   async execute(name: string, rawArgs: unknown): Promise<unknown> {
     const tool = this.get(name);
@@ -93,7 +79,7 @@ export const SearchFilesArgs = z.object({
   path: z.string().optional().describe("Relative directory to search."),
 });
 
-/** Build the canonical registry for this prototype. */
+/** Build the canonical registry for this server. */
 export function createToolRegistry(workspace: Workspace): ToolRegistry {
   const registry = new ToolRegistry();
 

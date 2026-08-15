@@ -7,65 +7,26 @@ import { z } from "zod";
 // environment take precedence (dotenv does not override by default).
 loadEnv();
 
-/**
- * Selectors used to drive the web chatbot. Every chatbot has different DOM,
- * so these are configurable. Defaults target a generic ChatGPT-style layout.
- */
-export const SelectorConfigSchema = z.object({
-  /** Where the user types their message. */
-  input: z.string().default("textarea, div[contenteditable='true']"),
-  /** Optional button to click to submit (instead of pressing Enter). */
-  submitButton: z.string().optional(),
-  /** Press Enter to submit when no submit button is configured. */
-  submitWithEnter: z.boolean().default(true),
-  /** Selector matching assistant message bubbles. */
-  assistantMessage: z.string().default("[data-message-author-role='assistant']"),
-  /** Optional "stop generating" control: visible while the bot is typing. */
-  stopGenerating: z.string().optional(),
-  /** Selector whose presence indicates a login/authentication screen. */
-  authIndicator: z.string().default("input[type='password']"),
-});
+export const TransportSchema = z.enum(["stdio", "http", "both"]);
 
 export const ConfigSchema = z.object({
-  /** URL of the web chatbot to drive. */
-  chatbotUrl: z.string().min(1, "CHATBOT_URL is required"),
-  /** Directory for the persistent Playwright browser profile (auth lives here). */
-  playwrightProfileDir: z.string().default("./browser-profile"),
-  /** Absolute path to the project the agent is allowed to modify. */
+  /** Absolute path to the single project directory the server may access. */
   workspaceRoot: z.string().min(1, "WORKSPACE_ROOT is required"),
-  /** Run the browser headless. Turn off for interactive authentication. */
-  headless: z.boolean().default(true),
-  /** Navigation / page-load timeout (ms). */
-  timeoutMs: z.number().positive().default(120_000),
-  /** How long to wait for a complete assistant response (ms). */
-  responseTimeoutMs: z.number().positive().default(120_000),
-  /** Idle window used to decide generation has finished (ms). */
-  idleTimeoutMs: z.number().positive().default(3_000),
-  /** Enable diagnostic logging + debug artifacts (screenshots/html). */
-  debug: z.boolean().default(false),
-  /** Directory for debug artifacts (only written on failure, when debug is on). */
-  debugDir: z.string().default("./.debug"),
-  /** Optional regex matched against the page URL to detect an auth redirect. */
-  authUrlPattern: z.string().optional(),
-  selectors: SelectorConfigSchema.default({}),
-  // --- OpenAI-compatible HTTP API -------------------------------------------
-  /** Serve an OpenAI-compatible HTTP API alongside MCP. */
-  openaiCompatEnabled: z.boolean().default(false),
-  /** Bind address for the HTTP API (127.0.0.1 by default). */
-  openaiCompatHost: z.string().default("127.0.0.1"),
-  /** Port for the HTTP API. */
-  openaiCompatPort: z.number().int().positive().default(8080),
-  /** Model id advertised by /v1/models and accepted by /v1/chat/completions. */
-  modelId: z.string().default("qwen-web"),
-  /** Bearer token required to call the API. Unauthenticated local access only
-   *  when unset AND allowNoAuth is true. */
+  /** Which MCP transport(s) to serve: stdio (local clients), http (remote
+   *  MCP / ChatGPT), or both. */
+  transport: TransportSchema.default("stdio"),
+  /** Bind address for the HTTP MCP transport (loopback by default). */
+  httpHost: z.string().default("127.0.0.1"),
+  /** Port for the HTTP MCP transport. */
+  httpPort: z.number().int().positive().default(8080),
+  /** Optional bearer token required on the HTTP transport. When unset the HTTP
+   *  transport refuses remote connections unless explicitly enabled below. */
   apiKey: z.string().optional(),
-  /** Allow unauthenticated local access when no API_KEY is configured. */
-  allowNoAuth: z.boolean().default(false),
+  /** Allow unauthenticated HTTP access when no API key is set (local only). */
+  allowUnauthenticated: z.boolean().default(false),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;
-export type SelectorConfig = z.infer<typeof SelectorConfigSchema>;
 
 function envBoolean(name: string): boolean | undefined {
   const raw = process.env[name];
@@ -87,8 +48,7 @@ function envNumber(name: string): number | undefined {
 function collectRaw(): Record<string, unknown> {
   let fileConfig: Record<string, unknown> = {};
 
-  const filePath =
-    process.env.CONFIG_FILE ?? path.resolve(process.cwd(), "config.json");
+  const filePath = process.env.CONFIG_FILE ?? path.resolve(process.cwd(), "config.json");
   if (existsSync(filePath)) {
     try {
       const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
@@ -106,45 +66,12 @@ function collectRaw(): Record<string, unknown> {
     if (value !== undefined) raw[key] = value;
   };
 
-  pick("chatbotUrl", process.env.CHATBOT_URL);
-  pick("playwrightProfileDir", process.env.PLAYWRIGHT_PROFILE_DIR);
   pick("workspaceRoot", process.env.WORKSPACE_ROOT);
-  pick("headless", envBoolean("CHATBOT_HEADLESS"));
-  pick("timeoutMs", envNumber("CHATBOT_TIMEOUT_MS"));
-  pick("responseTimeoutMs", envNumber("CHATBOT_RESPONSE_TIMEOUT_MS"));
-  pick("idleTimeoutMs", envNumber("CHATBOT_IDLE_TIMEOUT_MS"));
-  pick("debug", envBoolean("DEBUG_CHATBOT"));
-  pick("debugDir", process.env.DEBUG_DIR);
-  pick("authUrlPattern", process.env.CHATBOT_AUTH_URL_PATTERN);
-
-  pick("openaiCompatEnabled", envBoolean("OPENAI_COMPAT_ENABLED"));
-  pick("openaiCompatHost", process.env.OPENAI_COMPAT_HOST);
-  pick("openaiCompatPort", envNumber("OPENAI_COMPAT_PORT"));
-  pick("modelId", process.env.MODEL_ID);
-  pick("apiKey", process.env.API_KEY);
-  pick("allowNoAuth", envBoolean("OPENAI_COMPAT_ALLOW_NO_AUTH"));
-
-  const selectors = (raw.selectors ?? {}) as Record<string, unknown>;
-  pick("selectors", {
-    ...selectors,
-    input: process.env.CHATBOT_INPUT_SELECTOR ?? selectors.input,
-    submitButton: process.env.CHATBOT_SUBMIT_SELECTOR ?? selectors.submitButton,
-    assistantMessage:
-      process.env.CHATBOT_ASSISTANT_SELECTOR ?? selectors.assistantMessage,
-    stopGenerating:
-      process.env.CHATBOT_STOP_SELECTOR ?? selectors.stopGenerating,
-    authIndicator:
-      process.env.CHATBOT_AUTH_INDICATOR_SELECTOR ?? selectors.authIndicator,
-  });
-
-  // Backward compatibility: an older config.json may set "selectors.idleMs".
-  // Treat it as the new top-level idleTimeoutMs when no explicit value exists.
-  if (raw.idleTimeoutMs === undefined) {
-    const legacyIdle = (selectors as Record<string, unknown>).idleMs;
-    if (typeof legacyIdle === "number" && legacyIdle > 0) {
-      raw.idleTimeoutMs = legacyIdle;
-    }
-  }
+  pick("transport", process.env.MCP_TRANSPORT);
+  pick("httpHost", process.env.MCP_HTTP_HOST);
+  pick("httpPort", envNumber("MCP_HTTP_PORT"));
+  pick("apiKey", process.env.MCP_API_KEY);
+  pick("allowUnauthenticated", envBoolean("MCP_ALLOW_UNAUTHENTICATED"));
 
   return raw;
 }
